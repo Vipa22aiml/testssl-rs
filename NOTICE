@@ -1,0 +1,49 @@
+# Third-Party Notices & Provenance (`testssl-rs`)
+
+`testssl-rs` itself is licensed under the **GNU General Public License v2.0 only**
+(`GPL-2.0-only`); see [`LICENSE`](LICENSE) for the full license text.
+
+## Derived Reference Data & Design
+
+1. **`testssl/testssl.sh` (`3.3dev`, commit `e64c0d860402822413e86116dfaa17151ad146ad`)**
+   - Upstream: https://github.com/testssl/testssl.sh
+   - License: GNU General Public License v2.0 (`GPL-2.0`)
+   - Used for: reference architecture, protocol/check semantics, cipher suite
+     registry (`etc/cipher-mapping.txt` -> `361` TLS + `13` SSLv2 suites),
+     classical named-group registry (`etc/curves.txt`, `etc/curves-mapping.txt`
+     -> `46` classical groups, PQC/hybrid excluded), DH prime digests
+     (`etc/common-primes.txt` -> `101` SHA-256 digests), and client simulation
+     profiles (`etc/client-simulation.txt` -> `166` pure-classical TLS profiles,
+     PQC/hybrid excluded).
+
+2. **Qualys SSL Labs & `testssl.sh` Wireshark Captures**
+   - Source: `etc/client-simulation.txt` header in `testssl.sh`, originating from
+     https://api.dev.ssllabs.com/api/v3/getClients and manual Wireshark captures
+     documented in `etc/client-simulation.wiresharked.txt`.
+   - Used for: `crates/tls-scanner/src/checks/client_sim.rs` (`166` classical
+     browser/library ClientHello profiles).
+
+3. **Nmap `ssl-dh-params.nse`**
+   - Source: `etc/common-primes.txt` header in `testssl.sh`
+     (https://svn.nmap.org/nmap/scripts/ssl-dh-params.nse).
+   - Used for: `crates/tls-wire/src/common_primes.rs` (`101` SHA-256-indexed
+     known DH prime groups for Logjam / weak-modulus identification).
+
+4. **Bundled Root CA Trust Stores (`crates/tls-scanner/data/ca_stores/`)**
+   - Stored as `roots_der.bin` (`683,332` bytes, `590` SHA-256-deduplicated DER
+     certificates across `1,081` store entries) and `index.rs`.
+   - Per `testssl.sh`'s `etc/README.md`, **not all root CA stores are GPL-2.0**:
+     - **Mozilla** (`etc/Mozilla.pem`, 118 certs): https://curl.haxx.se/docs/caextract.html (MPL 2.0)
+     - **Apple** (`etc/Apple.pem`, 156 certs): macOS System Root / `apple-oss-distributions/security_certificates`
+     - **Java** (`etc/Java.pem`, 106 certs): JDK `lib/security/cacerts`
+     - **Linux** (`etc/Linux.pem`, 148 certs): Debian Linux CA bundle
+     - **Microsoft** (`etc/Microsoft.pem`, 553 certs): Windows Update / Common CA Database (CCADB, https://www.ccadb.org/)
+   - See [`crates/tls-scanner/data/ca_stores/README.md`](crates/tls-scanner/data/ca_stores/README.md)
+     for full provenance notes. Build with `--no-default-features` on
+     `tls-scanner` to exclude the bundled 5-store DER data and rely solely on
+     `webpki-roots` (Mozilla anchors).
+
+5. **Rust Dependencies**
+   - All Rust crate dependencies and versions are pinned in `Cargo.lock`
+     (including `rustls`, `rustls-webpki`, `webpki-roots`, `x509-parser`, `sha1`,
+     `sha2`, `ring`, `tokio`, `clap`, and `serde`).

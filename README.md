@@ -19,6 +19,49 @@
 | STARTTLS preambles | **`13`** (`smtp`, `imap`, `pop3`, `ftp`, `postgres`, `xmpp`, `xmpp-server`, `ldap`, `lmtp`, `nntp`, `mysql`, `telnet`, `sieve`) |
 | Crypto / cross-build note | Pure Rust networking/parsing **except `ring` `0.17.14`** (C/assembly crypto primitives; static `musl` cross-builds need a C/asm toolchain — this host has `aarch64-apple-darwin` installed only) |
 
+## One-Stop Setup for Coding Agents (Claude Code, Codex, Antigravity & Other Harnesses)
+
+See [`AGENTS.md`](AGENTS.md) for the full coding-harness runbook, guardrails, and architecture map. Quick copy-paste setup:
+
+```bash
+# 1. Build & verify (Rust >= 1.85; C/asm toolchain needed for ring 0.17.14)
+cargo test --workspace
+cargo check -p tls-scanner --no-default-features
+cargo build --release -p tls-audit-cli
+
+# 2. Scan with deterministic JSON array + CI gate (--fail-on runs BEFORE --severity)
+./target/release/testssl-rs -p -s --certs -H --rating --json-array --jsonfile report.json example.com:443
+
+# 3. Fleet streaming (O(1) RAM) & exit-code policy check
+./target/release/testssl-rs --file targets.txt -p -s --certs -H --rating --ndjsonfile fleet.ndjson --fail-on high
+```
+
+**CI / agent parsing contract:** Exit `0` = passed below `--fail-on`; exit `1` = CLI/IO/scan error **or** finding `>= --fail-on` (or cross-host DROWN when `--fail-on` is set). Always pass `--json-array` when parsing `--jsonfile`/`--jsonfile-pretty`, and treat `grade: "N/A"`, `partial: true`, and `inconclusive: true` as **unknown** (inspect `inconclusive_reasons`, `http_error`, `certs_error`, `revocation_errors`).
+
+**Optional MCP / tool-schema wrapper** *(wraps the `testssl-rs` CLI binary directly — no separate MCP daemon required)*:
+
+```json
+{
+  "name": "testssl_rs_scan",
+  "description": "Run classical SSL/TLS audit via testssl-rs CLI and return JSON array output. Confirm user authorization before setting phone_out, mx_scan, or opossum.",
+  "input_schema": {
+    "type": "object",
+    "required": ["target"],
+    "properties": {
+      "target": { "type": "string", "description": "host[:port] or URL" },
+      "std": { "type": "boolean", "default": true },
+      "full_ciphers": { "type": "boolean", "default": false },
+      "starttls": { "type": "string", "enum": ["none","smtp","imap","pop3","ftp","postgres","xmpp","xmpp-server","ldap","lmtp","nntp","mysql","telnet","sieve"] },
+      "add_ca": { "type": "string", "description": "Custom CA PEM/DER file or dir" },
+      "phone_out": { "type": "boolean", "default": false, "description": "Opt-in live CA OCSP/CRL fetches" },
+      "mx_scan": { "type": "boolean", "default": false, "description": "Opt-in outbound TCP/25 MX STARTTLS scan" },
+      "opossum": { "type": "boolean", "default": false, "description": "Opt-in port-80 Upgrade: TLS/1.0 probe" },
+      "fail_on": { "type": "string", "enum": ["warn","low","medium","high","critical"] }
+    }
+  }
+}
+```
+
 ## Quick Start
 
 ```bash
@@ -130,7 +173,7 @@ Measured sequentially on arm64 macOS (`/usr/bin/time -l`; legacy `testssl.sh` ru
 | :--- | :--- | :--- | :--- |
 | Legacy-only HTTPS headers (TLS 1.0/1.1, CBC, RSA, DHE, RC4, 3DES, export) | Default `rustls` handles TLS 1.2/1.3 ECDHE+AEAD only; pass `--openssl <legacy-bin>` or see `http_error` | Uses bundled/custom legacy OpenSSL + raw sockets | **Use `--openssl <legacy-bin>` or legacy `testssl.sh`** |
 | Active Heartbleed overread / exhaustive Bleichenbacher ROBOT | Safe/benign indicator probes only | Active Heartbleed payload (`18 <ver> 00 03 01 40 00`) & deeper ROBOT oracle | **Use legacy `testssl.sh`** for authorized exploitation proof |
-| TLS 1.3 `compress_certificate` (`0x001b`) | Honest `inconclusive` (TLS 1.3 `CompressedCertificate` msg `0x19` is encrypted) | Negotiates via OpenSSL | **Use legacy `testssl.sh`** |
+| TLS 1.3 `compress_certificate` (`0x001b`) | Honest `inconclusive` (RFC 8879 `CompressedCertificate` msg `0x19` is encrypted; `rustls`/`ring` lacks codecs) | Raw TLS 1.3 `tls_sockets` probe (`determine_cert_compression`, `testssl.sh:8554-8595`) parsing `Certificate Compression Algorithm:` from `parse_tls_serverhello` output (returns `none` if absent) | **Use legacy `testssl.sh`** if testing `0x001b` directly |
 | Active UDP QUIC/HTTP3 Initial probe | Passive `Alt-Svc: h3=` header only (no UDP QUIC stack) | Active QUIC/HTTP3 check (if tools available) | **Use legacy `testssl.sh`** when active UDP QUIC probing is needed |
 | Post-handshake Ticketbleed & Client-Initiated Renegotiation | Raw pre-Finished / pre-CKE only (marks post-handshake inconclusive) | Full handshake via OpenSSL | **Use legacy `testssl.sh`** for authoritative proof |
 | `POODLE_TLS`, `tls_truncation`, `youknowwho` | Not implemented | **Also unimplemented stubs** (`#FIXME` / `return 0`) | Neither implements these |
@@ -143,4 +186,4 @@ Measured sequentially on arm64 macOS (`/usr/bin/time -l`; legacy `testssl.sh` ru
 3. **Expect environment-specific external limits:** ISP egress commonly blocks outbound TCP port `25` (`--mx-scan` against `google.com` timed out locally); `smtp.gmail.com:587 -t smtp -p -U` throttles aggressive multi-wave scans; local port-`80` mocks require root (`EACCES`) for `--opossum` unit testing outside `101`/`200` loopback tests; `badssl.com:443` (`104.154.89.105`) drops/resets SYNs for both scanners.
 4. **Respect streaming vs. buffered cross-host DROWN:** `--ndjsonfile`/`--csvfile`/`--logfile` emit the stderr alert and trigger `--fail-on`, while only buffered `--jsonfile`/`--jsonfile-pretty`/`--htmlfile` rewrite affected reports with `drown_cross_host`.
 5. **Confirm OPSEC/egress before enabling `--phone-out`, `--mx-scan`, or `--opossum`**, and pass `--json-array` when downstream parsers expect a JSON array unconditionally.
-6. **Note repository hygiene:** `testssl-rs/.gitignore` excludes `/target/`, and `ring` `0.17.14` requires a C/asm toolchain for `musl` cross-builds.
+6. **Note repository hygiene:** `testssl-rs/.gitignore` excludes `/target/`; check `git status` before committing (`testssl-rs` may start without an initial commit). `ring` `0.17.14` requires a C/asm toolchain for `musl` cross-builds. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`AGENTS.md`](AGENTS.md).
