@@ -1,0 +1,32 @@
+# testssl-rs
+
+> Standalone, zero-subprocess classical SSL/TLS auditor in Rust (4 crates: tls-wire, tls-scanner, tls-audit-cli, tls-tui) with a live 6-tab Ratatui TUI. GPL-2.0-only. Classical TLS only (post-quantum cryptography is out of scope).
+
+Repository: https://github.com/Vipa22aiml/testssl-rs
+Headless CLI binary: `testssl-rs` (4.19 MiB arm64 macOS, 2 OS dylibs, 0 TUI deps, 0 subprocesses unless `--openssl` is passed)
+Interactive TUI binary: `testssl-tui` (4.63 MiB arm64 macOS, 2 OS dylibs, 6 live tabs: Fleet, Overview, Wire & TLS, Ciphers & Clients, Certs & CAs, Vulns & Policy)
+Capabilities: 374 ciphers (361 TLS + 13 SSLv2), 46 classical named groups (14 default probes, 0 PQC), 101 SHA-256 DH primes, 166 classical client profiles (26 default), 5 bundled CA stores (590 deduped DER roots) + `--add-ca`, 13 STARTTLS preambles, opt-in cached SSRF-guarded `--phone-out` OCSP/CRL, `--mx-scan`, pure-Rust TLS 1.2/1.3 resumption, benign Heartbleed & defensive ROBOT indicators, cross-host DROWN, `winshock` heuristic, opt-in `--opossum`, `starttls_injection`.
+
+## Docs
+- [README.md](README.md): Demo video/GIF, 16-dimension comparison vs legacy testssl.sh, verified benchmarks, CLI reference, MCP-style CLI tool schema, and honest gaps table
+- [AGENTS.md](AGENTS.md): Authoritative runbook for coding agents (layout, build/test commands, CI exit-code/JSON contract, 7 hard guardrails)
+- [CLAUDE.md](CLAUDE.md): Claude Code pointer to AGENTS.md
+- [LICENSE](LICENSE): GNU GPL v2 (`GPL-2.0-only`)
+- [NOTICE](NOTICE): Upstream attributions (testssl.sh, Qualys SSL Labs, Nmap ssl-dh-params.nse, 5 CA stores)
+- [crates/tls-scanner/data/ca_stores/README.md](crates/tls-scanner/data/ca_stores/README.md): CA bundle provenance and licensing
+
+## Key Commands
+- Test: `cargo test --workspace` (91 passing, 0 warnings)
+- Feature check: `cargo check -p tls-scanner --no-default-features`
+- Release build: `cargo build --release -p tls-audit-cli -p tls-tui`
+- Deterministic CI scan: `./target/release/testssl-rs -p -s --certs -H --rating --json-array --jsonfile report.json example.com:443`
+- Fleet streaming: `./target/release/testssl-rs --file targets.txt -p -s --certs -H --rating --ndjsonfile fleet.ndjson --fail-on high`
+- Interactive TUI: `./target/release/testssl-tui --file targets.txt -p -s --pfs -S --certs -H -U -c --rating`
+- Non-interactive TUI snapshot: `./target/release/testssl-tui example.com -p --exit-after-scan --dump-tab all --dump-size 140x42 --dump-screen dump.txt`
+
+## Agent Contract & Limits
+- Always pass `--json-array` when parsing `--jsonfile` or `--jsonfile-pretty`.
+- `--fail-on` evaluates before `--severity` filters output/exports; exit 0 = pass, exit 1 = error or finding >= threshold.
+- Treat `grade: "N/A"`, `partial: true`, and `inconclusive: true` as unknown (not clean).
+- Require user authorization before enabling `--phone-out`, `--mx-scan`, or `--opossum`.
+- Defer to legacy `testssl.sh` for legacy-only HTTPS headers without `--openssl <legacy-bin>`, active Heartbleed overread, exhaustive Bleichenbacher ROBOT, TLS 1.3 `0x001b` cert compression, active UDP QUIC/HTTP3, post-handshake Ticketbleed/Client Reneg, and PQC.

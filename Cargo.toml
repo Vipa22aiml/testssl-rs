@@ -12,6 +12,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-2.0-only"
+repository = "https://github.com/Vipa22aiml/testssl-rs"
+homepage = "https://github.com/Vipa22aiml/testssl-rs"
+readme = "README.md"
+keywords = ["tls", "ssl", "security", "audit", "ratatui"]
+categories = ["command-line-utilities", "network-programming"]
 
 [workspace.dependencies]
 bytes = "1"
