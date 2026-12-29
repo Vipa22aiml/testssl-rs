@@ -36,5 +36,5 @@ jobs:
       - name: Check tls-scanner without bundled CA stores
         run: cargo check -p tls-scanner --no-default-features
 
-      - name: Build release CLI binary
-        run: cargo build --release -p tls-audit-cli
+      - name: Build release CLI and TUI binaries
+        run: cargo build --release -p tls-audit-cli -p tls-tui

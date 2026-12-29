@@ -1,4 +1,5 @@
 use crate::checks::revocation::RevocationCache;
+use crate::events::{ProbeOutcomeKind, ScanEvent, WireDirection, WireFrameEvent, truncate_preview};
 use crate::target::{ProxyConfig, ScanTarget, StartTlsError, negotiate_starttls};
 use bytes::BytesMut;
 use futures::future::BoxFuture;
@@ -11,6 +12,7 @@ use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -21,7 +23,7 @@ use tls_wire::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
 #[derive(Debug, Error)]
@@ -514,6 +516,8 @@ pub struct ProbeEngine {
     pool: BufferPool,
     extra_roots: Arc<Vec<TrustAnchor<'static>>>,
     revocation_cache: Arc<RevocationCache>,
+    event_tx: Option<mpsc::Sender<ScanEvent>>,
+    dropped_events: Arc<AtomicU64>,
 }
 
 impl ProbeEngine {
@@ -542,6 +546,52 @@ impl ProbeEngine {
             pool: BufferPool::new(permits.saturating_mul(2)),
             extra_roots: Arc::new(Vec::new()),
             revocation_cache: Arc::new(RevocationCache::new()),
+            event_tx: None,
+            dropped_events: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn with_event_tx(mut self, tx: mpsc::Sender<ScanEvent>) -> Self {
+        self.event_tx = Some(tx);
+        self
+    }
+
+    pub fn with_event_channel(
+        mut self,
+        tx: Option<mpsc::Sender<ScanEvent>>,
+        dropped: Arc<AtomicU64>,
+    ) -> Self {
+        self.event_tx = tx;
+        self.dropped_events = dropped;
+        self
+    }
+
+    #[inline]
+    pub fn has_event_tx(&self) -> bool {
+        self.event_tx.is_some()
+    }
+
+    #[inline]
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn active_permits_used(&self) -> usize {
+        self.cfg
+            .concurrency
+            .max(1)
+            .saturating_sub(self.limiter.available_permits())
+    }
+
+    /// Non-blocking event emission. Drops events on backpressure and increments `dropped_events`;
+    /// never awaits or stalls probe tasks.
+    #[inline]
+    pub(crate) fn emit_event(&self, ev: ScanEvent) {
+        if let Some(tx) = &self.event_tx
+            && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(ev)
+        {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -726,8 +776,68 @@ impl ProbeEngine {
             client_hello
         };
 
-        let mut stream = self.open_stream_unlocked(addr, target).await?;
-        let res = self.write_and_read_flight(&mut *stream, payload).await;
+        let ev_ctx = self.has_event_tx().then(|| ProbeEventCtx {
+            target: target.host.clone(),
+            port: target.port,
+            scanned_ip: addr.ip().to_string(),
+            label: summarize_client_hello_label(payload),
+        });
+        if let Some(ctx) = &ev_ctx {
+            self.emit_event(ScanEvent::ProbeStarted {
+                target: ctx.target.clone(),
+                port: ctx.port,
+                label: ctx.label.clone(),
+            });
+        }
+
+        let mut stream = match self.open_stream_unlocked(addr, target).await {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(ctx) = &ev_ctx {
+                    let outcome = if matches!(e, ScanError::ConnectTimeout(_)) {
+                        ProbeOutcomeKind::Timeout
+                    } else {
+                        ProbeOutcomeKind::Error(e.to_string())
+                    };
+                    self.emit_event(ScanEvent::ProbeFinished {
+                        target: ctx.target.clone(),
+                        port: ctx.port,
+                        label: ctx.label.clone(),
+                        rtt_ms: 0.0,
+                        bytes_rx: 0,
+                        outcome,
+                    });
+                }
+                return Err(e);
+            }
+        };
+        let res = self
+            .write_and_read_flight_with_ctx(&mut *stream, payload, ev_ctx.as_ref())
+            .await;
+        if let Some(ctx) = &ev_ctx {
+            match &res {
+                Ok(out) => {
+                    self.emit_event(ScanEvent::ProbeFinished {
+                        target: ctx.target.clone(),
+                        port: ctx.port,
+                        label: ctx.label.clone(),
+                        rtt_ms: out.rtt_ms,
+                        bytes_rx: out.bytes_received,
+                        outcome: outcome_kind_from_probe(out),
+                    });
+                }
+                Err(e) => {
+                    self.emit_event(ScanEvent::ProbeFinished {
+                        target: ctx.target.clone(),
+                        port: ctx.port,
+                        label: ctx.label.clone(),
+                        rtt_ms: 0.0,
+                        bytes_rx: 0,
+                        outcome: ProbeOutcomeKind::Error(e.to_string()),
+                    });
+                }
+            }
+        }
         if self.cfg.debug_level >= 2 {
             match &res {
                 Ok(out) if out.timed_out => {
@@ -810,6 +920,41 @@ impl ProbeEngine {
     where
         S: AsyncRead + AsyncWrite + Unpin + ?Sized,
     {
+        self.write_and_read_flight_with_ctx(stream, payload, None)
+            .await
+    }
+
+    async fn write_and_read_flight_with_ctx<S>(
+        &self,
+        stream: &mut S,
+        payload: &[u8],
+        ev_ctx: Option<&ProbeEventCtx>,
+    ) -> Result<ProbeOutcome, ScanError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    {
+        if let Some(ctx) = ev_ctx {
+            let (preview, truncated) = truncate_preview(payload);
+            let ct = payload.first().copied().unwrap_or(0);
+            let rv = if payload.len() >= 3 {
+                u16::from_be_bytes([payload[1], payload[2]])
+            } else {
+                0
+            };
+            self.emit_event(ScanEvent::WireFrame(WireFrameEvent {
+                target: ctx.target.clone(),
+                port: ctx.port,
+                scanned_ip: ctx.scanned_ip.clone(),
+                dir: WireDirection::Tx,
+                content_type: ct,
+                record_version: rv,
+                record_len: payload.len().saturating_sub(5),
+                summary: ctx.label.clone(),
+                preview,
+                truncated,
+            }));
+        }
+
         let overall_deadline = tokio::time::Instant::now() + self.cfg.read_timeout;
         let tls_started = Instant::now();
 
@@ -833,6 +978,7 @@ impl ProbeEngine {
         let mut latest_flight = ServerFlight::default();
         let mut consumed_bytes = 0usize;
         let mut scanned_end = 0usize;
+        let mut rx_emitted = false;
 
         loop {
             if buf.len() >= MAX_SERVER_FLIGHT_BYTES {
@@ -881,6 +1027,15 @@ impl ProbeEngine {
                             Ok(fl) => {
                                 consumed_bytes = fl.bytes_consumed;
                                 let done = fl.is_complete();
+                                if !rx_emitted
+                                    && let Some(ctx) = ev_ctx
+                                    && (fl.server_hello.is_some()
+                                        || !fl.alerts.is_empty()
+                                        || done)
+                                {
+                                    rx_emitted = true;
+                                    self.emit_rx_frame(ctx, &buf, &fl);
+                                }
                                 latest_flight = fl;
                                 if done {
                                     break;
@@ -898,6 +1053,28 @@ impl ProbeEngine {
                         }
                     }
                     if invalid_record {
+                        if !rx_emitted
+                            && let Some(ctx) = ev_ctx
+                            && !buf.is_empty()
+                        {
+                            let (preview, prev_trunc) = truncate_preview(&buf);
+                            self.emit_event(ScanEvent::WireFrame(WireFrameEvent {
+                                target: ctx.target.clone(),
+                                port: ctx.port,
+                                scanned_ip: ctx.scanned_ip.clone(),
+                                dir: WireDirection::Rx,
+                                content_type: buf[0],
+                                record_version: if buf.len() >= 3 {
+                                    u16::from_be_bytes([buf[1], buf[2]])
+                                } else {
+                                    0
+                                },
+                                record_len: buf.len().saturating_sub(5),
+                                summary: "invalid TLS record header".into(),
+                                preview,
+                                truncated: prev_trunc,
+                            }));
+                        }
                         break;
                     }
                 }
@@ -951,12 +1128,36 @@ impl ProbeEngine {
             tokio::time::sleep(self.cfg.probe_delay).await;
         }
 
+        let ev_ctx = self.has_event_tx().then(|| ProbeEventCtx {
+            target: target.host.clone(),
+            port: target.port,
+            scanned_ip: addr.ip().to_string(),
+            label: format!("two-step:{}", summarize_client_hello_label(client_hello)),
+        });
+        if let Some(ctx) = &ev_ctx {
+            self.emit_event(ScanEvent::ProbeStarted {
+                target: ctx.target.clone(),
+                port: ctx.port,
+                label: ctx.label.clone(),
+            });
+        }
+
         let mut stream = self.open_stream_unlocked(addr, target).await?;
         let first = self
-            .write_and_read_flight(&mut *stream, client_hello)
+            .write_and_read_flight_with_ctx(&mut *stream, client_hello, ev_ctx.as_ref())
             .await?;
 
         if !first.accepted() {
+            if let Some(ctx) = &ev_ctx {
+                self.emit_event(ScanEvent::ProbeFinished {
+                    target: ctx.target.clone(),
+                    port: ctx.port,
+                    label: ctx.label.clone(),
+                    rtt_ms: first.rtt_ms,
+                    bytes_rx: first.bytes_received,
+                    outcome: outcome_kind_from_probe(&first),
+                });
+            }
             return Ok(TwoStepOutcome {
                 first,
                 second_flight: ServerFlight::default(),
@@ -969,6 +1170,28 @@ impl ProbeEngine {
                 second_read_error: None,
                 second_truncated: false,
             });
+        }
+
+        if let Some(ctx) = &ev_ctx {
+            let (preview, prev_trunc) = truncate_preview(follow_up);
+            let ct = follow_up.first().copied().unwrap_or(0);
+            let rv = if follow_up.len() >= 3 {
+                u16::from_be_bytes([follow_up[1], follow_up[2]])
+            } else {
+                0
+            };
+            self.emit_event(ScanEvent::WireFrame(WireFrameEvent {
+                target: ctx.target.clone(),
+                port: ctx.port,
+                scanned_ip: ctx.scanned_ip.clone(),
+                dir: WireDirection::Tx,
+                content_type: ct,
+                record_version: rv,
+                record_len: follow_up.len().saturating_sub(5),
+                summary: format!("follow-up ct=0x{ct:02x} ({}B)", follow_up.len()),
+                preview,
+                truncated: prev_trunc,
+            }));
         }
 
         match timeout(self.cfg.read_timeout, stream.write_all(follow_up)).await {
@@ -1083,6 +1306,43 @@ impl ProbeEngine {
             }
         }
 
+        if let Some(ctx) = &ev_ctx {
+            if !raw.is_empty() {
+                self.emit_rx_frame(ctx, &raw, &second_flight);
+            }
+            let outcome = if second_timed_out {
+                ProbeOutcomeKind::Timeout
+            } else if second_invalid_record {
+                ProbeOutcomeKind::InvalidRecord
+            } else if let Some(err) = &second_read_error {
+                ProbeOutcomeKind::Error(err.clone())
+            } else if let Some(alert) = second_flight.alerts.first() {
+                ProbeOutcomeKind::Rejected {
+                    alert: Some(alert.description.label().to_string()),
+                }
+            } else {
+                ProbeOutcomeKind::Accepted {
+                    version: second_flight
+                        .server_hello
+                        .as_ref()
+                        .and_then(|s| s.negotiated_version),
+                    cipher: second_flight.server_hello.as_ref().map(|s| s.cipher_suite),
+                    group: second_flight
+                        .server_hello
+                        .as_ref()
+                        .and_then(|s| s.selected_key_share_group),
+                }
+            };
+            self.emit_event(ScanEvent::ProbeFinished {
+                target: ctx.target.clone(),
+                port: ctx.port,
+                label: ctx.label.clone(),
+                rtt_ms: first.rtt_ms,
+                bytes_rx: first.bytes_received + raw.len(),
+                outcome,
+            });
+        }
+
         Ok(TwoStepOutcome {
             first,
             second_flight,
@@ -1114,7 +1374,36 @@ impl ProbeEngine {
             tokio::time::sleep(self.cfg.probe_delay).await;
         }
 
+        let ev_ctx = self.has_event_tx().then(|| ProbeEventCtx {
+            target: target.host.clone(),
+            port: target.port,
+            scanned_ip: addr.ip().to_string(),
+            label: "proto:SSLv2".into(),
+        });
+        if let Some(ctx) = &ev_ctx {
+            self.emit_event(ScanEvent::ProbeStarted {
+                target: ctx.target.clone(),
+                port: ctx.port,
+                label: ctx.label.clone(),
+            });
+        }
+
         let mut stream = self.open_stream_unlocked(addr, target).await?;
+        if let Some(ctx) = &ev_ctx {
+            let (preview, prev_trunc) = truncate_preview(sslv2_hello);
+            self.emit_event(ScanEvent::WireFrame(WireFrameEvent {
+                target: ctx.target.clone(),
+                port: ctx.port,
+                scanned_ip: ctx.scanned_ip.clone(),
+                dir: WireDirection::Tx,
+                content_type: sslv2_hello.first().copied().unwrap_or(0),
+                record_version: 0x0002,
+                record_len: sslv2_hello.len().saturating_sub(2),
+                summary: "SSLv2 CLIENT-HELLO".into(),
+                preview,
+                truncated: prev_trunc,
+            }));
+        }
         let overall_deadline = tokio::time::Instant::now() + self.cfg.read_timeout;
         let tls_started = Instant::now();
 
@@ -1182,6 +1471,53 @@ impl ProbeEngine {
             }
         }
         let rtt_ms = first_byte_rtt_ms.unwrap_or_else(|| round_ms(tls_started.elapsed()));
+        if let Some(ctx) = &ev_ctx {
+            if !buf.is_empty() {
+                let (preview, prev_trunc) = truncate_preview(&buf);
+                let summary = if server_hello.is_some() {
+                    "SSLv2 SERVER-HELLO"
+                } else if rejected_non_sslv2 {
+                    "non-SSLv2 reply"
+                } else {
+                    "SSLv2 raw response"
+                };
+                self.emit_event(ScanEvent::WireFrame(WireFrameEvent {
+                    target: ctx.target.clone(),
+                    port: ctx.port,
+                    scanned_ip: ctx.scanned_ip.clone(),
+                    dir: WireDirection::Rx,
+                    content_type: buf[0],
+                    record_version: if server_hello.is_some() { 0x0002 } else { 0 },
+                    record_len: buf.len(),
+                    summary: summary.into(),
+                    preview,
+                    truncated: prev_trunc,
+                }));
+            }
+            let outcome = if server_hello.is_some() {
+                ProbeOutcomeKind::Accepted {
+                    version: Some(tls_wire::TlsVersion::SslV2),
+                    cipher: None,
+                    group: None,
+                }
+            } else if timed_out {
+                ProbeOutcomeKind::Timeout
+            } else if let Some(err) = &error {
+                ProbeOutcomeKind::Error(err.clone())
+            } else {
+                ProbeOutcomeKind::Rejected {
+                    alert: rejected_non_sslv2.then(|| "non_sslv2".into()),
+                }
+            };
+            self.emit_event(ScanEvent::ProbeFinished {
+                target: ctx.target.clone(),
+                port: ctx.port,
+                label: ctx.label.clone(),
+                rtt_ms,
+                bytes_rx: buf.len(),
+                outcome,
+            });
+        }
         Ok(Sslv2Outcome {
             server_hello,
             rtt_ms,
@@ -1243,6 +1579,112 @@ impl ProbeEngine {
 
 fn round_ms(d: Duration) -> f64 {
     (d.as_secs_f64() * 100_000.0).round() / 100.0
+}
+
+struct ProbeEventCtx {
+    target: String,
+    port: u16,
+    scanned_ip: String,
+    label: String,
+}
+
+impl ProbeEngine {
+    fn emit_rx_frame(&self, ctx: &ProbeEventCtx, buf: &[u8], fl: &ServerFlight) {
+        let (preview, truncated) = truncate_preview(buf);
+        let content_type = buf.first().copied().unwrap_or(0);
+        let record_version = if buf.len() >= 3 {
+            u16::from_be_bytes([buf[1], buf[2]])
+        } else {
+            0
+        };
+        let record_len = if buf.len() >= 5 {
+            u16::from_be_bytes([buf[3], buf[4]]) as usize
+        } else {
+            buf.len()
+        };
+        let summary = if let Some(sh) = &fl.server_hello {
+            let ver = sh
+                .negotiated_version
+                .map(|v| v.label())
+                .unwrap_or("unknown");
+            if sh.is_hello_retry_request {
+                format!("HelloRetryRequest {ver} cs=0x{:04x}", sh.cipher_suite)
+            } else {
+                format!("ServerHello {ver} cs=0x{:04x}", sh.cipher_suite)
+            }
+        } else if let Some(alert) = fl.alerts.first() {
+            format!("Alert {:?}:{}", alert.level, alert.description.label())
+        } else if fl.received_heartbeat_response {
+            "HeartbeatResponse".into()
+        } else {
+            format!("{} record(s) ({}B)", fl.records_parsed, buf.len())
+        };
+        self.emit_event(ScanEvent::WireFrame(WireFrameEvent {
+            target: ctx.target.clone(),
+            port: ctx.port,
+            scanned_ip: ctx.scanned_ip.clone(),
+            dir: WireDirection::Rx,
+            content_type,
+            record_version,
+            record_len,
+            summary,
+            preview,
+            truncated,
+        }));
+    }
+}
+
+fn outcome_kind_from_probe(out: &ProbeOutcome) -> ProbeOutcomeKind {
+    if let Some(sh) = &out.flight.server_hello
+        && (out.accepted() || sh.is_hello_retry_request)
+    {
+        return ProbeOutcomeKind::Accepted {
+            version: sh.negotiated_version,
+            cipher: Some(sh.cipher_suite),
+            group: sh.selected_key_share_group,
+        };
+    }
+    if out.timed_out {
+        ProbeOutcomeKind::Timeout
+    } else if out.invalid_record {
+        ProbeOutcomeKind::InvalidRecord
+    } else if let Some(err) = &out.read_error {
+        ProbeOutcomeKind::Error(err.clone())
+    } else {
+        ProbeOutcomeKind::Rejected {
+            alert: out
+                .flight
+                .alerts
+                .first()
+                .map(|a| a.description.label().to_string()),
+        }
+    }
+}
+
+fn summarize_client_hello_label(payload: &[u8]) -> String {
+    if payload.len() >= 11 && payload[0] == 0x16 && payload[5] == 0x01 {
+        let ver = u16::from_be_bytes([payload[9], payload[10]]);
+        let vstr = match ver {
+            0x0300 => "SSLv3",
+            0x0301 => "TLSv1.0",
+            0x0302 => "TLSv1.1",
+            0x0303 => "TLSv1.2+",
+            _ => "TLS",
+        };
+        let mut suites = 0usize;
+        if payload.len() >= 44 {
+            let sid_len = payload[43] as usize;
+            let cs_pos = 44 + sid_len;
+            if cs_pos + 2 <= payload.len() {
+                suites = (u16::from_be_bytes([payload[cs_pos], payload[cs_pos + 1]]) as usize) / 2;
+            }
+        }
+        format!("ClientHello {vstr} ({suites} suites)")
+    } else if let Some(&ct) = payload.first() {
+        format!("raw ct=0x{ct:02x} ({}B)", payload.len())
+    } else {
+        "empty".into()
+    }
 }
 
 /// Removes optional modern extensions (EMS 0x0017, ETM 0x0016, SCT 0x0012, status_request 0x0005)
@@ -1841,5 +2283,95 @@ mod tests {
                 None => std::env::remove_var("no_proxy"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn event_tx_emits_wire_frames_and_drops_on_backpressure_without_blocking() {
+        // 1. Bounded channel capacity=1 drops excess events and increments dropped_events without awaiting
+        let (tx_full, mut rx_full) = mpsc::channel(1);
+        let engine_full = ProbeEngine::new(ProbeConfig::default()).with_event_tx(tx_full);
+        for i in 0..5usize {
+            engine_full.emit_event(ScanEvent::TargetStarted {
+                target: "drop.internal".into(),
+                port: 443,
+                index: i,
+                total: 5,
+            });
+        }
+        assert_eq!(engine_full.dropped_events(), 4);
+        assert!(rx_full.try_recv().is_ok());
+
+        // 2. Loopback probe_raw emits ProbeStarted, WireFrame(Tx), WireFrame(Rx), ProbeFinished
+        struct EchoHello;
+        impl TransportConnector for EchoHello {
+            fn connect(
+                &self,
+                _addr: SocketAddr,
+                _t: Duration,
+            ) -> BoxFuture<'_, Result<BoxedTransport, ScanError>> {
+                Box::pin(async move {
+                    let (c, mut s) = tokio::io::duplex(2048);
+                    tokio::spawn(async move {
+                        let mut req = [0u8; 256];
+                        let _ = s.read(&mut req).await;
+                        let mut sh = vec![0x03, 0x03];
+                        sh.extend_from_slice(&[0x11; 32]);
+                        sh.push(0);
+                        sh.extend_from_slice(&[0xc0, 0x2f, 0x00]);
+                        let mut wire = vec![
+                            0x16,
+                            0x03,
+                            0x03,
+                            0x00,
+                            (sh.len() + 4) as u8,
+                            0x02,
+                            0x00,
+                            0x00,
+                            sh.len() as u8,
+                        ];
+                        wire.extend_from_slice(&sh);
+                        wire.extend_from_slice(&[
+                            0x16, 0x03, 0x03, 0x00, 0x04, 0x0e, 0x00, 0x00, 0x00,
+                        ]);
+                        let _ = s.write_all(&wire).await;
+                    });
+                    Ok(Box::new(c) as BoxedTransport)
+                })
+            }
+        }
+        let (tx, mut rx) = mpsc::channel(32);
+        let eng = ProbeEngine::with_connector(ProbeConfig::default(), Arc::new(EchoHello))
+            .with_event_tx(tx);
+        let ch = tls_wire::ClientHelloBuilder::for_protocol(tls_wire::TlsVersion::Tls12)
+            .build_record()
+            .unwrap();
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let target = ScanTarget::parse("ev.internal:443").unwrap();
+        let out = eng.probe_raw(addr, &target, &ch).await.unwrap();
+        assert!(out.accepted());
+
+        let mut saw_start = false;
+        let mut saw_tx = false;
+        let mut saw_rx = false;
+        let mut saw_finish = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                ScanEvent::ProbeStarted { .. } => saw_start = true,
+                ScanEvent::WireFrame(w) if w.dir == WireDirection::Tx => {
+                    assert!(w.preview.len() <= crate::events::MAX_WIRE_PREVIEW_BYTES);
+                    saw_tx = true;
+                }
+                ScanEvent::WireFrame(w) if w.dir == WireDirection::Rx => {
+                    assert!(w.summary.contains("ServerHello"));
+                    saw_rx = true;
+                }
+                ScanEvent::ProbeFinished {
+                    outcome: ProbeOutcomeKind::Accepted { cipher: Some(0xc02f), .. },
+                    ..
+                } => saw_finish = true,
+                _ => {}
+            }
+        }
+        assert!(saw_start && saw_tx && saw_rx && saw_finish);
     }
 }

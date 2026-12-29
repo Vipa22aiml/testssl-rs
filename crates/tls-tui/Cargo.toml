@@ -1,0 +1,19 @@
+[package]
+name = "tls-tui"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+
+[[bin]]
+name = "testssl-tui"
+path = "src/main.rs"
+
+[dependencies]
+tls-scanner = { path = "../tls-scanner" }
+tls-wire = { path = "../tls-wire" }
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

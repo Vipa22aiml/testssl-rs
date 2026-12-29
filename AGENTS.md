@@ -6,8 +6,10 @@ Authoritative instructions for coding agents (Claude Code, Codex, Cursor, Antigr
 
 - `Cargo.toml` / `Cargo.lock` — Rust 2024 workspace (MSRV `1.85`), `license = "GPL-2.0-only"`.
 - `crates/tls-wire/` — Pure-Rust SSLv2–TLS 1.3 wire framing, `ClientHelloBuilder`, `ServerFlight`, TLV extensions (`SNI`, `ALPN`, `NPN`, `GREASE`, `0x001b`, `status_request`, `SCT`), `361` TLS + `13` SSLv2 ciphers, `46` classical named groups (`14` default probes, `0` PQC), and `101` SHA-256 DH prime digests. Zero crypto/C deps.
-- `crates/tls-scanner/` — Async Tokio probe engine, `13` STARTTLS preambles, HTTP `CONNECT` proxy (`--proxy auto` + `NO_PROXY`), opt-in `openssl_fallback.rs`, checks (`protocols`, `ciphers`, `pfs`, `server_defaults`, `certs`, `revocation`, `http`, `dns`, `vulns`, `client_sim`), `rating.rs`, `report.rs`, and `data/ca_stores/` (`5` bundled CA stores, `590` deduped DER roots, default-on feature `bundled-ca-stores`).
-- `crates/tls-audit-cli/` — `testssl-rs` binary (`src/main.rs`).
+- `crates/tls-scanner/` — Async Tokio probe engine, `13` STARTTLS preambles, HTTP `CONNECT` proxy (`--proxy auto` + `NO_PROXY`), opt-in `openssl_fallback.rs`, non-blocking `events.rs` (`ScanEvent` stream, zero allocs when headless), checks (`protocols`, `ciphers`, `pfs`, `server_defaults`, `certs`, `revocation`, `http`, `dns`, `vulns`, `client_sim`), `rating.rs`, `report.rs`, and `data/ca_stores/` (`5` bundled CA stores, `590` deduped DER roots, default-on feature `bundled-ca-stores`).
+- `crates/tls-audit-cli/` — Headless `testssl-rs` binary (`src/main.rs`, zero TUI dependencies).
+- `crates/tls-tui/` — Interactive 6-tab Ratatui `testssl-tui` binary (`ratatui` + `crossterm`, `--dump-screen` headless snapshots).
+- `docs/` — Introduction video (`demo.gif`, `demo.mp4`) rendered from real `testssl-tui` frames.
 - `LICENSE`, `NOTICE`, `crates/tls-scanner/data/ca_stores/README.md` — GPL-2.0 license and upstream data provenance.
 - `.github/workflows/ci.yml` — CI workflow (`ubuntu-latest` + `macos-latest`).
 - `.gitignore` — Excludes `/target/`. *(Note: check `git status` before committing; do not assume a prior initial commit exists.)*
@@ -22,12 +24,13 @@ cargo --version && rustc --version
 cargo check --workspace --no-default-features 2>/dev/null || \
   cargo check -p tls-scanner --no-default-features
 
-# Full workspace test suite (expect 0 failures, 0 warnings)
+# Full workspace test suite (expect 91 passed, 0 failed, 0 warnings)
 cargo test --workspace
 
-# Release build -> target/release/testssl-rs (~4.14 MiB stripped arm64 Mach-O, 2 OS dylibs)
-cargo build --release -p tls-audit-cli
+# Release builds -> target/release/testssl-rs (4.19 MiB) & target/release/testssl-tui (4.63 MiB)
+cargo build --release -p tls-audit-cli -p tls-tui
 ./target/release/testssl-rs --help
+./target/release/testssl-tui --help
 
 # Optional cross-build (not installed by default on macOS hosts)
 # ring 0.17.14 compiles C/asm; musl targets require e.g. cargo-zigbuild or a musl gcc toolchain.

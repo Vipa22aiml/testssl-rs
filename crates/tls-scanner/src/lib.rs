@@ -1,5 +1,6 @@
 pub mod checks;
 pub mod engine;
+pub mod events;
 pub mod openssl_fallback;
 pub mod rating;
 pub mod report;
@@ -13,6 +14,10 @@ pub use checks::revocation::RevocationCache;
 pub use engine::{
     BoxedTransport, MtlsIdentity, ProbeConfig, ProbeEngine, ProbeOutcome, ScanError, Sslv2Outcome,
     TcpConnector, TransportConnector, TwoStepOutcome,
+};
+pub use events::{
+    MAX_WIRE_PREVIEW_BYTES, ProbeOutcomeKind, ScanEvent, WireDirection, WireFrameEvent,
+    truncate_preview,
 };
 pub use openssl_fallback::LegacyOpensslResult;
 pub use rating::GradeReport;
@@ -188,6 +193,13 @@ async fn run_scan_multi_ip_with_engine(
     ip_sel: &IpSelection,
 ) -> Result<Vec<ScanReport>, ScanError> {
     let addrs = engine.resolve(target).await?;
+    if engine.has_event_tx() {
+        engine.emit_event(ScanEvent::TargetResolved {
+            target: target.host.clone(),
+            port: target.port,
+            ips: addrs.iter().map(|a| a.ip().to_string()).collect(),
+        });
+    }
     match ip_sel {
         IpSelection::One => {
             let mut last_err: Option<ScanError> = None;
@@ -435,31 +447,87 @@ pub async fn run_fleet_scan_streaming_with_drown<F>(
     ip_sel: &IpSelection,
     target_concurrency: usize,
     extra_roots: Arc<Vec<TrustAnchor<'static>>>,
-    mut on_report: F,
+    on_report: F,
 ) -> (Vec<(usize, Result<(), ScanError>)>, Vec<CrossHostDrownAlert>)
 where
     F: FnMut(&ScanReport),
 {
-    let engine = Arc::new(ProbeEngine::new_with_extras(
-        probe_cfg.clone(),
+    let (results, alerts, _dropped) = run_fleet_scan_streaming_with_events(
+        targets,
+        options,
+        probe_cfg,
+        ip_sel,
+        target_concurrency,
         extra_roots,
-        Arc::new(RevocationCache::new()),
-    ));
-    let limit = target_concurrency.max(1);
-    let mut s = stream::iter(targets.iter().enumerate().map(|(idx, target)| {
-        let engine = Arc::clone(&engine);
-        async move {
-            let res = run_scan_multi_ip_with_engine(&engine, target, options, ip_sel).await;
-            (idx, res)
-        }
-    }))
-    .buffer_unordered(limit);
+        None,
+        on_report,
+    )
+    .await;
+    (results, alerts)
+}
 
-    let mut results = Vec::with_capacity(targets.len());
+/// Streaming fleet scan with optional non-blocking `ScanEvent` channel (zero allocation when `None`).
+/// Returns `(per_target_results, cross_host_drown_alerts, dropped_events)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_fleet_scan_streaming_with_events<F>(
+    targets: &[ScanTarget],
+    options: &ScanOptions,
+    probe_cfg: &ProbeConfig,
+    ip_sel: &IpSelection,
+    target_concurrency: usize,
+    extra_roots: Arc<Vec<TrustAnchor<'static>>>,
+    event_tx: Option<tokio::sync::mpsc::Sender<ScanEvent>>,
+    mut on_report: F,
+) -> (
+    Vec<(usize, Result<(), ScanError>)>,
+    Vec<CrossHostDrownAlert>,
+    u64,
+)
+where
+    F: FnMut(&ScanReport),
+{
+    let fleet_started = Instant::now();
+    let dropped_events = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let engine = Arc::new(
+        ProbeEngine::new_with_extras(
+            probe_cfg.clone(),
+            extra_roots,
+            Arc::new(RevocationCache::new()),
+        )
+        .with_event_channel(event_tx, Arc::clone(&dropped_events)),
+    );
+    let total = targets.len();
+    let limit = target_concurrency.max(1);
+    let futs: Vec<_> = targets
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(idx, target)| {
+            let engine = Arc::clone(&engine);
+            let options = options.clone();
+            let ip_sel = ip_sel.clone();
+            async move {
+                engine.emit_event(ScanEvent::TargetStarted {
+                    target: target.host.clone(),
+                    port: target.port,
+                    index: idx,
+                    total,
+                });
+                let res = run_scan_multi_ip_with_engine(&engine, &target, &options, &ip_sel).await;
+                (idx, res)
+            }
+        })
+        .collect();
+    let mut s = stream::iter(futs).buffer_unordered(limit);
+
+    let mut results = Vec::with_capacity(total);
     let mut drown_entries: Vec<(String, String, bool)> = Vec::new();
+    let mut targets_ok = 0usize;
+    let mut targets_err = 0usize;
     while let Some((idx, res)) = s.next().await {
         match res {
             Ok(reports) => {
+                targets_ok += 1;
                 for rep in &reports {
                     if let Some(spki) = leaf_rsa_spki(rep) {
                         drown_entries.push((
@@ -468,16 +536,39 @@ where
                             report_sslv2_offered(rep),
                         ));
                     }
+                    if engine.has_event_tx() {
+                        engine.emit_event(ScanEvent::TargetFinished {
+                            target: rep.target.clone(),
+                            port: rep.port,
+                            report: Box::new(rep.clone()),
+                        });
+                    }
                     on_report(rep);
                 }
                 results.push((idx, Ok(())));
             }
-            Err(e) => results.push((idx, Err(e))),
+            Err(e) => {
+                targets_err += 1;
+                results.push((idx, Err(e)));
+            }
         }
     }
     results.sort_by_key(|(idx, _)| *idx);
     let alerts = compute_cross_host_drown_alerts(&drown_entries);
-    (results, alerts)
+    if engine.has_event_tx() {
+        for alert in &alerts {
+            engine.emit_event(ScanEvent::CrossHostDrown(alert.clone()));
+        }
+    }
+    let dropped = dropped_events.load(std::sync::atomic::Ordering::Relaxed);
+    engine.emit_event(ScanEvent::FleetSummary {
+        targets_total: total,
+        targets_ok,
+        targets_err,
+        elapsed_ms: fleet_started.elapsed().as_millis() as u64,
+        dropped_events: dropped,
+    });
+    (results, alerts, dropped)
 }
 
 pub async fn run_scan_with_engine(
@@ -529,8 +620,19 @@ pub async fn run_scan_with_engine_on_addr(
         );
     }
 
+    let sec_t0 = Instant::now();
     let mut protocols_rep = if need_protocols {
-        Some(run_protocols_check_opts(engine, scan_addr, target, options.sslv2).await?)
+        let rep = run_protocols_check_opts(engine, scan_addr, target, options.sslv2).await?;
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "protocols",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: true,
+            });
+        }
+        Some(rep)
     } else {
         None
     };
@@ -546,58 +648,89 @@ pub async fn run_scan_with_engine_on_addr(
         })
         .unwrap_or_default();
 
+    let sec_t0 = Instant::now();
     let ciphers_rep = if need_ciphers {
-        Some(
-            run_ciphers_check_with_options(
-                engine,
-                scan_addr,
-                target,
-                &offered_protocols,
-                options.std_ciphers_only,
-                options.single_cipher,
-                options.show_each,
-            )
-            .await?,
+        let rep = run_ciphers_check_with_options(
+            engine,
+            scan_addr,
+            target,
+            &offered_protocols,
+            options.std_ciphers_only,
+            options.single_cipher,
+            options.show_each,
         )
+        .await?;
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "ciphers",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: !rep.incomplete,
+            });
+        }
+        Some(rep)
     } else {
         None
     };
 
+    let sec_t0 = Instant::now();
     let pfs_rep = if need_pfs {
         let accepted_slice = ciphers_rep
             .as_ref()
             .map(|c| c.accepted.as_slice())
             .unwrap_or(&[]);
-        Some(
-            run_pfs_check(
-                engine,
-                scan_addr,
-                target,
-                &offered_protocols,
-                accepted_slice,
-            )
-            .await?,
+        let rep = run_pfs_check(
+            engine,
+            scan_addr,
+            target,
+            &offered_protocols,
+            accepted_slice,
         )
+        .await?;
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "pfs",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: !rep.incomplete,
+            });
+        }
+        Some(rep)
     } else {
         None
     };
 
+    let sec_t0 = Instant::now();
     let server_defaults_rep = if need_server_defaults {
         let pr = protocols_rep.as_ref().expect("protocols collected");
         let accepted_slice = ciphers_rep
             .as_ref()
             .map(|c| c.accepted.as_slice())
             .unwrap_or(&[]);
-        Some(run_server_defaults_check(engine, scan_addr, target, pr, accepted_slice).await?)
+        let rep =
+            run_server_defaults_check(engine, scan_addr, target, pr, accepted_slice).await?;
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "server_defaults",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: true,
+            });
+        }
+        Some(rep)
     } else {
         None
     };
 
     // Only attempt HTTPS GET / on raw TLS targets (unless --assume-http explicitly overrides).
+    let sec_t0 = Instant::now();
     let (mut http_rep, mut http_error) = if options.http_headers
         && (target.starttls == StartTlsProtocol::None || options.assume_http)
     {
-        match run_http_headers_check_with_options(
+        let out = match run_http_headers_check_with_options(
             engine,
             scan_addr,
             target,
@@ -608,7 +741,17 @@ pub async fn run_scan_with_engine_on_addr(
         {
             Ok(rep) => (Some(rep), None),
             Err(e) => (None, Some(e.to_string())),
+        };
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "http",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: out.0.is_some(),
+            });
         }
+        out
     } else {
         (None, None)
     };
@@ -669,6 +812,7 @@ pub async fn run_scan_with_engine_on_addr(
         pr.alpn_negotiated.push(proto.to_string());
     }
 
+    let sec_t0 = Instant::now();
     let (certs_rep, certs_error) = if options.certs {
         let pr = protocols_rep.as_ref().expect("protocols collected");
         let wire_certs = if !pr.wire_certs_der.is_empty() {
@@ -689,7 +833,7 @@ pub async fn run_scan_with_engine_on_addr(
         } else {
             None
         };
-        match run_certs_check_with_options(
+        let out = match run_certs_check_with_options(
             engine,
             scan_addr,
             target,
@@ -708,11 +852,22 @@ pub async fn run_scan_with_engine_on_addr(
                 ),
             ),
             Err(e) => (None, Some(e.to_string())),
+        };
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "certs",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: out.0.is_some(),
+            });
         }
+        out
     } else {
         (None, None)
     };
 
+    let sec_t0 = Instant::now();
     let dns_rep = if options.nodns == NodnsMode::Normal
         && (options.dns_caa || options.dns_mx)
         && engine.config().proxy.is_none()
@@ -720,58 +875,85 @@ pub async fn run_scan_with_engine_on_addr(
     {
         let check_https_rr = options.dns_caa;
         let check_rdns = options.dns_caa;
-        Some(
-            run_dns_checks_with_ip(
-                &target.host,
-                Some(scan_addr.ip()),
-                options.dns_caa,
-                options.dns_mx,
-                check_https_rr,
-                check_rdns,
-            )
-            .await,
+        let rep = run_dns_checks_with_ip(
+            &target.host,
+            Some(scan_addr.ip()),
+            options.dns_caa,
+            options.dns_mx,
+            check_https_rr,
+            check_rdns,
         )
+        .await;
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "dns",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: true,
+            });
+        }
+        Some(rep)
     } else {
         None
     };
 
+    let sec_t0 = Instant::now();
     let vulns_rep = if need_vulns {
         let pr = protocols_rep.as_ref().expect("protocols collected");
         let cr = ciphers_rep.as_ref().expect("ciphers collected");
         let pfs_r = pfs_rep.as_ref().expect("pfs collected");
-        Some(
-            run_vulns_check_with_options(
-                engine,
-                scan_addr,
-                target,
-                pr,
-                &CiphersReportView {
-                    accepted: &cr.accepted,
-                    incomplete: cr.incomplete,
-                },
-                pfs_r,
-                http_rep.as_ref(),
-                server_defaults_rep.as_ref(),
-                options.opossum,
-                options.ids_friendly,
-            )
-            .await?,
+        let rep = run_vulns_check_with_options(
+            engine,
+            scan_addr,
+            target,
+            pr,
+            &CiphersReportView {
+                accepted: &cr.accepted,
+                incomplete: cr.incomplete,
+            },
+            pfs_r,
+            http_rep.as_ref(),
+            server_defaults_rep.as_ref(),
+            options.opossum,
+            options.ids_friendly,
         )
+        .await?;
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "vulns",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: true,
+            });
+        }
+        Some(rep)
     } else {
         None
     };
 
+    let sec_t0 = Instant::now();
     let client_sims = if options.client_simulations {
-        Some(
+        let rep =
             run_client_simulations_mode(engine, scan_addr, target, options.all_client_sims)
-                .await?,
-        )
+                .await?;
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "client_sim",
+                elapsed_ms: sec_t0.elapsed().as_millis() as u64,
+                ok: true,
+            });
+        }
+        Some(rep)
     } else {
         None
     };
 
     let rating_rep = if options.rating {
-        Some(compute_grade_with_errors(
+        let rep = compute_grade_with_errors(
             protocols_rep.as_ref(),
             ciphers_rep.as_ref(),
             pfs_rep.as_ref(),
@@ -780,7 +962,17 @@ pub async fn run_scan_with_engine_on_addr(
             http_rep.as_ref(),
             certs_error.as_deref(),
             http_error.as_deref(),
-        ))
+        );
+        if engine.has_event_tx() {
+            engine.emit_event(ScanEvent::SectionComplete {
+                target: target.host.clone(),
+                port: target.port,
+                section: "rating",
+                elapsed_ms: 0,
+                ok: true,
+            });
+        }
+        Some(rep)
     } else {
         None
     };
